@@ -1,4 +1,4 @@
-name: Build Hello APK
+name: Build Agent Chat APK
 
 on:
   push:
@@ -32,7 +32,7 @@ jobs:
 
       - name: Generate project files
         run: |
-          mkdir -p app/src/main/java/com/example/hello
+          mkdir -p app/src/main/java/com/example/agentchat
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -49,7 +49,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "HelloAPK"
+          rootProject.name = "AgentChat"
           include(":app")
           EOF
 
@@ -72,10 +72,10 @@ jobs:
               id 'org.jetbrains.kotlin.android'
           }
           android {
-              namespace 'com.example.hello'
+              namespace 'com.example.agentchat'
               compileSdk 35
               defaultConfig {
-                  applicationId 'com.example.hello'
+                  applicationId 'com.example.agentchat'
                   minSdk 26
                   targetSdk 35
                   versionCode 1
@@ -94,10 +94,12 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
               <application
-                  android:label="Hello APK"
+                  android:label="Agent Chat"
                   android:icon="@android:drawable/sym_def_app_icon"
-                  android:theme="@android:style/Theme.Material.Light">
+                  android:theme="@android:style/Theme.Material.Light"
+                  android:usesCleartextTraffic="true">
                   <activity
                       android:name=".MainActivity"
                       android:exported="true">
@@ -110,26 +112,252 @@ jobs:
           </manifest>
           EOF
 
-          cat > app/src/main/java/com/example/hello/MainActivity.kt <<'EOF'
-          package com.example.hello
+          cat > app/src/main/java/com/example/agentchat/MainActivity.kt <<'EOF'
+          package com.example.agentchat
 
           import android.app.Activity
-          import android.os.Bundle
-          import android.widget.TextView
+          import android.content.Context
           import android.graphics.Color
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.InputType
           import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.io.OutputStreamWriter
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
 
           class MainActivity : Activity() {
+
+              private lateinit var urlInput: EditText
+              private lateinit var questionInput: EditText
+              private lateinit var sendButton: Button
+              private lateinit var clearButton: Button
+              private lateinit var historyView: TextView
+              private lateinit var historyScroll: ScrollView
+
+              private var history = JSONArray()
+              private val prefs by lazy { getSharedPreferences("agent_prefs", Context.MODE_PRIVATE) }
+              private val ui = Handler(Looper.getMainLooper())
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val tv = TextView(this).apply {
-                      text = "Hello from Kotlin + GitHub Actions!"
-                      textSize = 24f
-                      gravity = Gravity.CENTER
-                      setTextColor(Color.BLACK)
-                      setBackgroundColor(Color.WHITE)
+                  buildUi()
+                  loadHistory()
+                  renderHistory()
+              }
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(32, 48, 32, 32)
                   }
-                  setContentView(tv)
+
+                  urlInput = EditText(this).apply {
+                      hint = "Endpoint URL (paste here)"
+                      setSingleLine()
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                  }
+
+                  questionInput = EditText(this).apply {
+                      hint = "Ask your question..."
+                      minLines = 2
+                      gravity = Gravity.TOP
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                  }
+
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                  }
+
+                  sendButton = Button(this).apply { text = "Send" }
+                  clearButton = Button(this).apply { text = "Clear history" }
+
+                  row.addView(sendButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  row.addView(clearButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+                  historyView = TextView(this).apply {
+                      textSize = 14f
+                      setTextColor(Color.BLACK)
+                      setPadding(16, 16, 16, 16)
+                  }
+
+                  historyScroll = ScrollView(this).apply {
+                      addView(historyView)
+                  }
+
+                  root.addView(urlInput)
+                  root.addView(questionInput)
+                  root.addView(row)
+                  root.addView(historyScroll, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                  ))
+
+                  setContentView(root)
+
+                  sendButton.setOnClickListener { sendQuestion() }
+                  clearButton.setOnClickListener { clearHistory() }
+              }
+
+              private fun sendQuestion() {
+                  val endpoint = urlInput.text.toString().trim()
+                  val question = questionInput.text.toString().trim()
+
+                  if (endpoint.isEmpty()) {
+                      addEntry("error", "Endpoint URL is empty.")
+                      return
+                  }
+                  if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) {
+                      addEntry("error", "Endpoint must start with http:// or https://")
+                      return
+                  }
+                  if (question.isEmpty()) {
+                      addEntry("error", "Question is empty.")
+                      return
+                  }
+
+                  addEntry("user", question)
+                  questionInput.setText("")
+                  sendButton.isEnabled = false
+                  sendButton.text = "Sending..."
+                  historyScroll.post { historyScroll.fullScroll(View.FOCUS_DOWN) }
+
+                  Thread {
+                      val answer = postQuestion(endpoint, question)
+                      ui.post {
+                          addEntry("assistant", answer)
+                          sendButton.isEnabled = true
+                          sendButton.text = "Send"
+                          historyScroll.post { historyScroll.fullScroll(View.FOCUS_DOWN) }
+                      }
+                  }.start()
+              }
+
+              private fun postQuestion(endpoint: String, question: String): String {
+                  return try {
+                      val url = URL(endpoint)
+                      val conn = (url.openConnection() as HttpURLConnection).apply {
+                          requestMethod = "POST"
+                          connectTimeout = 15_000
+                          readTimeout = 60_000
+                          doOutput = true
+                          setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                          setRequestProperty("Accept", "application/json")
+                      }
+
+                      val payload = JSONObject().put("query", question).toString()
+                      OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload) }
+
+                      val code = conn.responseCode
+                      val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                      val body = stream?.bufferedReader()?.use(BufferedReader::readText) ?: ""
+
+                      if (code !in 200..299) {
+                          "HTTP $code\n${body.ifBlank { "(no body)" }}"
+                      } else {
+                          extractAnswer(body)
+                      }
+                  } catch (e: Exception) {
+                      "Error: ${e.javaClass.simpleName}: ${e.message ?: "unknown"}"
+                  }
+              }
+
+              private fun extractAnswer(body: String): String {
+                  if (body.isBlank()) return "(empty response)"
+                  return try {
+                      when (val parsed = parseAny(body)) {
+                          is JSONObject -> {
+                              val keys = listOf(
+                                  "response", "answer", "text", "output",
+                                  "message", "result", "reply", "content"
+                              )
+                              for (k in keys) {
+                                  if (parsed.has(k)) {
+                                      val v = parsed.get(k)
+                                      return if (v is String) v else v.toString()
+                                  }
+                              }
+                              parsed.toString(2)
+                          }
+                          is JSONArray -> parsed.toString(2)
+                          else -> body
+                      }
+                  } catch (_: Exception) {
+                      body
+                  }
+              }
+
+              private fun parseAny(s: String): Any {
+                  val t = s.trim()
+                  return when {
+                      t.startsWith("{") -> JSONObject(t)
+                      t.startsWith("[") -> JSONArray(t)
+                      else -> t
+                  }
+              }
+
+              private fun addEntry(role: String, text: String) {
+                  val entry = JSONObject().apply {
+                      put("role", role)
+                      put("text", text)
+                      put("ts", System.currentTimeMillis())
+                  }
+                  history.put(entry)
+                  saveHistory()
+                  renderHistory()
+              }
+
+              private fun clearHistory() {
+                  history = JSONArray()
+                  saveHistory()
+                  renderHistory()
+              }
+
+              private fun saveHistory() {
+                  prefs.edit().putString("history", history.toString()).apply()
+              }
+
+              private fun loadHistory() {
+                  val raw = prefs.getString("history", null) ?: return
+                  history = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
+              }
+
+              private fun renderHistory() {
+                  if (history.length() == 0) {
+                      historyView.text = "(No history yet)"
+                      return
+                  }
+                  val sb = StringBuilder()
+                  val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+                  for (i in 0 until history.length()) {
+                      val e = history.getJSONObject(i)
+                      val role = e.optString("role", "?")
+                      val text = e.optString("text", "")
+                      val ts = e.optLong("ts", 0L)
+                      val label = when (role) {
+                          "user" -> "YOU"
+                          "assistant" -> "AGENT"
+                          "error" -> "ERROR"
+                          else -> role.uppercase()
+                      }
+                      sb.append("[").append(fmt.format(Date(ts))).append("] ")
+                        .append(label).append("\n")
+                      sb.append(text).append("\n\n")
+                  }
+                  historyView.text = sb.toString()
               }
           }
           EOF
@@ -140,7 +368,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: HelloAPK-debug
+          name: AgentChat-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
