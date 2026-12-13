@@ -33,6 +33,7 @@ jobs:
       - name: Generate project files
         run: |
           mkdir -p app/src/main/java/com/example/agentchat
+          mkdir -p app/src/main/res/values
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -89,6 +90,25 @@ jobs:
                   jvmTarget = '17'
               }
           }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'com.google.android.material:material:1.12.0'
+              implementation 'io.noties.markwon:core:4.6.2'
+          }
+          EOF
+
+          cat > app/src/main/res/values/themes.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.AgentChat" parent="Theme.Material3.DayNight.NoActionBar">
+                  <item name="colorPrimary">#6750A4</item>
+                  <item name="colorOnPrimary">#FFFFFF</item>
+                  <item name="colorPrimaryContainer">#EADDFF</item>
+                  <item name="colorOnPrimaryContainer">#21005D</item>
+                  <item name="colorSurface">#FEF7FF</item>
+                  <item name="colorOnSurface">#1D1B20</item>
+              </style>
+          </resources>
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
@@ -98,11 +118,12 @@ jobs:
               <application
                   android:label="Agent Chat"
                   android:icon="@android:drawable/sym_def_app_icon"
-                  android:theme="@android:style/Theme.Material.Light"
+                  android:theme="@style/Theme.AgentChat"
                   android:usesCleartextTraffic="true">
                   <activity
                       android:name=".MainActivity"
-                      android:exported="true">
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -115,7 +136,6 @@ jobs:
           cat > app/src/main/java/com/example/agentchat/MainActivity.kt <<'EOF'
           package com.example.agentchat
 
-          import android.app.Activity
           import android.content.Context
           import android.graphics.Color
           import android.os.Bundle
@@ -124,30 +144,33 @@ jobs:
           import android.text.InputType
           import android.view.Gravity
           import android.view.View
-          import android.widget.Button
-          import android.widget.EditText
+          import android.view.ViewGroup
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+          import com.google.android.material.appbar.MaterialToolbar
+          import com.google.android.material.button.MaterialButton
+          import com.google.android.material.card.MaterialCardView
+          import com.google.android.material.textfield.TextInputEditText
+          import com.google.android.material.textfield.TextInputLayout
+          import io.noties.markwon.Markwon
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.BufferedReader
-          import java.io.InputStreamReader
           import java.io.OutputStreamWriter
           import java.net.HttpURLConnection
           import java.net.URL
-          import java.text.SimpleDateFormat
-          import java.util.Date
-          import java.util.Locale
 
-          class MainActivity : Activity() {
+          class MainActivity : AppCompatActivity() {
 
-              private lateinit var urlInput: EditText
-              private lateinit var questionInput: EditText
-              private lateinit var sendButton: Button
-              private lateinit var clearButton: Button
-              private lateinit var historyView: TextView
-              private lateinit var historyScroll: ScrollView
+              private lateinit var urlInput: TextInputEditText
+              private lateinit var questionInput: TextInputEditText
+              private lateinit var sendButton: MaterialButton
+              private lateinit var clearButton: MaterialButton
+              private lateinit var chatContainer: LinearLayout
+              private lateinit var scrollView: ScrollView
+              private lateinit var markwon: Markwon
 
               private var history = JSONArray()
               private val prefs by lazy { getSharedPreferences("agent_prefs", Context.MODE_PRIVATE) }
@@ -155,6 +178,7 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
+                  markwon = Markwon.create(this)
                   buildUi()
                   loadHistory()
                   renderHistory()
@@ -163,49 +187,86 @@ jobs:
               private fun buildUi() {
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setPadding(32, 48, 32, 32)
+                      setBackgroundColor(Color.parseColor("#FEF7FF"))
                   }
 
-                  urlInput = EditText(this).apply {
-                      hint = "Endpoint URL (paste here)"
-                      setSingleLine()
+                  // Toolbar
+                  val toolbar = MaterialToolbar(this).apply {
+                      title = "Agent Chat"
+                      setTitleTextColor(Color.parseColor("#1D1B20"))
+                      setBackgroundColor(Color.parseColor("#FEF7FF"))
+                      elevation = 4f
+                  }
+                  root.addView(toolbar)
+
+                  // Chat Area
+                  scrollView = ScrollView(this).apply {
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                      )
+                  }
+                  chatContainer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(24, 24, 24, 24)
+                  }
+                  scrollView.addView(chatContainer)
+                  root.addView(scrollView)
+
+                  // Bottom Input Area
+                  val inputArea = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(32, 16, 32, 32)
+                      setBackgroundColor(Color.parseColor("#F3EDF7"))
+                  }
+
+                  val urlLayout = TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedStyle).apply {
+                      hint = "Endpoint URL"
+                      boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+                  }
+                  urlInput = TextInputEditText(urlLayout.context).apply {
                       inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                      setSingleLine()
                   }
+                  urlLayout.addView(urlInput)
+                  inputArea.addView(urlLayout)
 
-                  questionInput = EditText(this).apply {
-                      hint = "Ask your question..."
+                  val questionLayout = TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedStyle).apply {
+                      hint = "Ask a question..."
+                      boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                      ).apply { topMargin = 16 }
+                  }
+                  questionInput = TextInputEditText(questionLayout.context).apply {
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
                       minLines = 2
                       gravity = Gravity.TOP
-                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
                   }
+                  questionLayout.addView(questionInput)
+                  inputArea.addView(questionLayout)
 
-                  val row = LinearLayout(this).apply {
+                  val buttonRow = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                      ).apply { topMargin = 16 }
                   }
 
-                  sendButton = Button(this).apply { text = "Send" }
-                  clearButton = Button(this).apply { text = "Clear history" }
-
-                  row.addView(sendButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                  row.addView(clearButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-                  historyView = TextView(this).apply {
-                      textSize = 14f
-                      setTextColor(Color.BLACK)
-                      setPadding(16, 16, 16, 16)
+                  clearButton = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                      text = "Clear History"
+                      setTextColor(Color.parseColor("#6750A4"))
+                  }
+                  sendButton = MaterialButton(this).apply {
+                      text = "Send"
+                      setBackgroundColor(Color.parseColor("#6750A4"))
+                      setTextColor(Color.WHITE)
                   }
 
-                  historyScroll = ScrollView(this).apply {
-                      addView(historyView)
-                  }
+                  buttonRow.addView(clearButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = 16 })
+                  buttonRow.addView(sendButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  inputArea.addView(buttonRow)
 
-                  root.addView(urlInput)
-                  root.addView(questionInput)
-                  root.addView(row)
-                  root.addView(historyScroll, LinearLayout.LayoutParams(
-                      LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-                  ))
-
+                  root.addView(inputArea)
                   setContentView(root)
 
                   sendButton.setOnClickListener { sendQuestion() }
@@ -217,31 +278,34 @@ jobs:
                   val question = questionInput.text.toString().trim()
 
                   if (endpoint.isEmpty()) {
-                      addEntry("error", "Endpoint URL is empty.")
+                      addEntryToHistory("error", "Endpoint URL is empty.")
                       return
                   }
                   if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) {
-                      addEntry("error", "Endpoint must start with http:// or https://")
+                      addEntryToHistory("error", "Endpoint must start with http:// or https://")
                       return
                   }
                   if (question.isEmpty()) {
-                      addEntry("error", "Question is empty.")
+                      addEntryToHistory("error", "Question is empty.")
                       return
                   }
 
-                  addEntry("user", question)
+                  // Save URL persistently
+                  prefs.edit().putString("saved_url", endpoint).apply()
+
+                  addEntryToHistory("user", question)
                   questionInput.setText("")
                   sendButton.isEnabled = false
-                  sendButton.text = "Sending..."
-                  historyScroll.post { historyScroll.fullScroll(View.FOCUS_DOWN) }
+                  sendButton.text = "Thinking..."
+                  scrollToBottom()
 
                   Thread {
                       val answer = postQuestion(endpoint, question)
                       ui.post {
-                          addEntry("assistant", answer)
+                          addEntryToHistory("assistant", answer)
                           sendButton.isEnabled = true
                           sendButton.text = "Send"
-                          historyScroll.post { historyScroll.fullScroll(View.FOCUS_DOWN) }
+                          scrollToBottom()
                       }
                   }.start()
               }
@@ -251,8 +315,8 @@ jobs:
                       val url = URL(endpoint)
                       val conn = (url.openConnection() as HttpURLConnection).apply {
                           requestMethod = "POST"
-                          connectTimeout = 15_000
-                          readTimeout = 60_000
+                          connectTimeout = 15000
+                          readTimeout = 60000
                           doOutput = true
                           setRequestProperty("Content-Type", "application/json; charset=utf-8")
                           setRequestProperty("Accept", "application/json")
@@ -266,12 +330,12 @@ jobs:
                       val body = stream?.bufferedReader()?.use(BufferedReader::readText) ?: ""
 
                       if (code !in 200..299) {
-                          "HTTP $code\n${body.ifBlank { "(no body)" }}"
+                          "**HTTP Error $code**\n\n```\n${body.ifBlank { "(no body)" }}\n```"
                       } else {
                           extractAnswer(body)
                       }
                   } catch (e: Exception) {
-                      "Error: ${e.javaClass.simpleName}: ${e.message ?: "unknown"}"
+                      "**Network Error**\n\n${e.javaClass.simpleName}: ${e.message ?: "unknown"}"
                   }
               }
 
@@ -280,10 +344,7 @@ jobs:
                   return try {
                       when (val parsed = parseAny(body)) {
                           is JSONObject -> {
-                              val keys = listOf(
-                                  "response", "answer", "text", "output",
-                                  "message", "result", "reply", "content"
-                              )
+                              val keys = listOf("response", "answer", "text", "output", "message", "result", "reply", "content")
                               for (k in keys) {
                                   if (parsed.has(k)) {
                                       val v = parsed.get(k)
@@ -309,7 +370,7 @@ jobs:
                   }
               }
 
-              private fun addEntry(role: String, text: String) {
+              private fun addEntryToHistory(role: String, text: String) {
                   val entry = JSONObject().apply {
                       put("role", role)
                       put("text", text)
@@ -331,33 +392,93 @@ jobs:
               }
 
               private fun loadHistory() {
+                  // Load saved URL
+                  val savedUrl = prefs.getString("saved_url", "") ?: ""
+                  urlInput.setText(savedUrl)
+
+                  // Load saved chat
                   val raw = prefs.getString("history", null) ?: return
                   history = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
               }
 
               private fun renderHistory() {
+                  chatContainer.removeAllViews()
                   if (history.length() == 0) {
-                      historyView.text = "(No history yet)"
+                      val emptyView = TextView(this).apply {
+                          text = "No messages yet. Paste an endpoint and start chatting!"
+                          gravity = Gravity.CENTER
+                          setTextColor(Color.parseColor("#49454F"))
+                          setPadding(0, 100, 0, 0)
+                      }
+                      chatContainer.addView(emptyView)
                       return
                   }
-                  val sb = StringBuilder()
-                  val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+
                   for (i in 0 until history.length()) {
                       val e = history.getJSONObject(i)
                       val role = e.optString("role", "?")
                       val text = e.optString("text", "")
-                      val ts = e.optLong("ts", 0L)
-                      val label = when (role) {
-                          "user" -> "YOU"
-                          "assistant" -> "AGENT"
-                          "error" -> "ERROR"
-                          else -> role.uppercase()
-                      }
-                      sb.append("[").append(fmt.format(Date(ts))).append("] ")
-                        .append(label).append("\n")
-                      sb.append(text).append("\n\n")
+                      addMessageBubble(role, text)
                   }
-                  historyView.text = sb.toString()
+              }
+
+              private fun addMessageBubble(role: String, text: String) {
+                  val isUser = role == "user"
+                  val isError = role == "error"
+                  val bgColor = when {
+                      isUser -> Color.parseColor("#EADDFF")
+                      isError -> Color.parseColor("#FFDAD6")
+                      else -> Color.parseColor("#F3EDF7")
+                  }
+
+                  val card = MaterialCardView(this).apply {
+                      radius = 48f
+                      cardElevation = 2f
+                      setCardBackgroundColor(bgColor)
+                      val params = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.WRAP_CONTENT,
+                          LinearLayout.LayoutParams.WRAP_CONTENT
+                      )
+                      params.setMargins(0, 8, 0, 8)
+                      params.gravity = if (isUser) Gravity.END else Gravity.START
+                      layoutParams = params
+                  }
+
+                  val container = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(32, 24, 32, 24)
+                  }
+
+                  val roleLabel = TextView(this).apply {
+                      this.text = when (role) { "user" -> "You"; "error" -> "System"; else -> "Agent" }
+                      textSize = 12f
+                      setTextColor(Color.parseColor("#49454F"))
+                      setTypeface(null, android.graphics.Typeface.BOLD)
+                  }
+
+                  val textView = TextView(this).apply {
+                      textSize = 16f
+                      setTextColor(Color.parseColor("#1D1B20"))
+                      setTextIsSelectable(true) // Makes it copyable
+                  }
+
+                  // Render Markdown for Agent, plain text for others
+                  if (role == "assistant" || role == "error") {
+                      markwon.setMarkdown(textView, text)
+                  } else {
+                      textView.text = text
+                  }
+
+                  container.addView(roleLabel)
+                  container.addView(textView)
+                  card.addView(container)
+                  chatContainer.addView(card)
+              }
+
+              private fun scrollToBottom() {
+                  scrollView.post {
+                      scrollView.fullScroll(View.FOCUS_DOWN)
+                  }
               }
           }
           EOF
