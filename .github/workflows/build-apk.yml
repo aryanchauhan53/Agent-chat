@@ -241,7 +241,7 @@ jobs:
                       val embedder = textEmbedder ?: return null
                       return try {
                           val result = embedder.embed(text)
-                          result.embeddingResult().embeddings().firstOrNull()?.embedding()
+                          result.embeddingResult().embeddings().firstOrNull()?.floatEmbedding()
                       } catch (e: Exception) {
                           Log.e("AgentChat", "Embedding failed", e)
                           null
