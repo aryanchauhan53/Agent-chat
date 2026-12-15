@@ -34,6 +34,7 @@ jobs:
         run: |
           mkdir -p app/src/main/java/com/example/agentchat
           mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/assets
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -89,11 +90,15 @@ jobs:
               kotlinOptions {
                   jvmTarget = '17'
               }
+              androidResources {
+                  noCompress 'tflite'
+              }
           }
           dependencies {
               implementation 'androidx.appcompat:appcompat:1.7.0'
               implementation 'com.google.android.material:material:1.12.0'
               implementation 'io.noties.markwon:core:4.6.2'
+              implementation 'com.google.mediapipe:tasks-text:0.10.14'
           }
           EOF
 
@@ -142,6 +147,7 @@ jobs:
           import android.os.Handler
           import android.os.Looper
           import android.text.InputType
+          import android.util.Log
           import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
@@ -154,6 +160,8 @@ jobs:
           import com.google.android.material.card.MaterialCardView
           import com.google.android.material.textfield.TextInputEditText
           import com.google.android.material.textfield.TextInputLayout
+          import com.google.mediapipe.tasks.core.BaseOptions
+          import com.google.mediapipe.tasks.text.textembedder.TextEmbedder
           import io.noties.markwon.Markwon
           import org.json.JSONArray
           import org.json.JSONObject
@@ -161,8 +169,15 @@ jobs:
           import java.io.OutputStreamWriter
           import java.net.HttpURLConnection
           import java.net.URL
+          import kotlin.math.sqrt
 
           class MainActivity : AppCompatActivity() {
+
+              private data class QAEntry(
+                  val question: String,
+                  val answer: String,
+                  val embedding: FloatArray
+              )
 
               private lateinit var urlInput: TextInputEditText
               private lateinit var questionInput: TextInputEditText
@@ -176,12 +191,114 @@ jobs:
               private val prefs by lazy { getSharedPreferences("agent_prefs", Context.MODE_PRIVATE) }
               private val ui = Handler(Looper.getMainLooper())
 
+              // ---- Semantic search state ----
+              private var textEmbedder: TextEmbedder? = null
+              private val embedLock = Any()
+              private val qaContext = mutableListOf<QAEntry>()
+              private val maxContextEntries = 50
+              private val topK = 5
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   markwon = Markwon.create(this)
                   buildUi()
                   loadHistory()
                   renderHistory()
+
+                  // Initialize embedder off the main thread
+                  Thread {
+                      initEmbedder()
+                      rebuildQaContextFromHistory()
+                  }.start()
+              }
+
+              override fun onDestroy() {
+                  synchronized(embedLock) {
+                      try { textEmbedder?.close() } catch (_: Exception) {}
+                      textEmbedder = null
+                  }
+                  super.onDestroy()
+              }
+
+              private fun initEmbedder() {
+                  try {
+                      val baseOptions = BaseOptions.builder()
+                          .setModelAssetPath("universal_sentence_encoder.tflite")
+                          .build()
+                      val options = TextEmbedder.TextEmbedderOptions.builder()
+                          .setBaseOptions(baseOptions)
+                          .build()
+                      val embedder = TextEmbedder.createFromOptions(this, options)
+                      synchronized(embedLock) { textEmbedder = embedder }
+                      Log.d("AgentChat", "Embedder initialized successfully")
+                  } catch (e: Exception) {
+                      Log.e("AgentChat", "Failed to initialize embedder", e)
+                  }
+              }
+
+              private fun embed(text: String): FloatArray? {
+                  synchronized(embedLock) {
+                      val embedder = textEmbedder ?: return null
+                      return try {
+                          val result = embedder.embed(text)
+                          result.embeddingResult().embeddings().firstOrNull()?.embedding()
+                      } catch (e: Exception) {
+                          Log.e("AgentChat", "Embedding failed", e)
+                          null
+                      }
+                  }
+              }
+
+              private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+                  if (a.size != b.size || a.isEmpty()) return 0f
+                  var dot = 0f
+                  var normA = 0f
+                  var normB = 0f
+                  for (i in a.indices) {
+                      dot += a[i] * b[i]
+                      normA += a[i] * a[i]
+                      normB += b[i] * b[i]
+                  }
+                  val denom = sqrt(normA) * sqrt(normB)
+                  return if (denom > 0f) dot / denom else 0f
+              }
+
+              private fun findTopContext(queryVector: FloatArray): List<QAEntry> {
+                  val snapshot = synchronized(qaContext) { qaContext.toList() }
+                  return snapshot
+                      .map { it to cosineSimilarity(queryVector, it.embedding) }
+                      .sortedByDescending { it.second }
+                      .take(topK)
+                      .map { it.first }
+              }
+
+              private fun rebuildQaContextFromHistory() {
+                  val pairs = mutableListOf<Pair<String, String>>()
+                  var pendingQuestion: String? = null
+                  for (i in 0 until history.length()) {
+                      val e = history.getJSONObject(i)
+                      val role = e.optString("role", "")
+                      val text = e.optString("text", "")
+                      when (role) {
+                          "user" -> pendingQuestion = text
+                          "assistant" -> {
+                              if (pendingQuestion != null) {
+                                  pairs.add(pendingQuestion to text)
+                                  pendingQuestion = null
+                              }
+                          }
+                      }
+                  }
+                  val recent = pairs.takeLast(maxContextEntries)
+                  synchronized(qaContext) { qaContext.clear() }
+                  for ((q, a) in recent) {
+                      val vec = embed("Q: $q\nA: $a") ?: continue
+                      synchronized(qaContext) {
+                          qaContext.add(QAEntry(q, a, vec))
+                          while (qaContext.size > maxContextEntries) qaContext.removeAt(0)
+                      }
+                  }
+                  Log.d("AgentChat", "Rebuilt QA context: ${qaContext.size} entries")
               }
 
               private fun buildUi() {
@@ -190,7 +307,6 @@ jobs:
                       setBackgroundColor(Color.parseColor("#FEF7FF"))
                   }
 
-                  // Toolbar
                   val toolbar = MaterialToolbar(this).apply {
                       title = "Agent Chat"
                       setTitleTextColor(Color.parseColor("#1D1B20"))
@@ -199,7 +315,6 @@ jobs:
                   }
                   root.addView(toolbar)
 
-                  // Chat Area
                   scrollView = ScrollView(this).apply {
                       layoutParams = LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
@@ -212,7 +327,6 @@ jobs:
                   scrollView.addView(chatContainer)
                   root.addView(scrollView)
 
-                  // Bottom Input Area
                   val inputArea = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setPadding(32, 16, 32, 32)
@@ -290,7 +404,6 @@ jobs:
                       return
                   }
 
-                  // Save URL persistently
                   prefs.edit().putString("saved_url", endpoint).apply()
 
                   addEntryToHistory("user", question)
@@ -300,7 +413,22 @@ jobs:
                   scrollToBottom()
 
                   Thread {
-                      val answer = postQuestion(endpoint, question)
+                      val queryVector = embed(question)
+                      val contextEntries = if (queryVector != null) findTopContext(queryVector) else emptyList()
+                      Log.d("AgentChat", "Using ${contextEntries.size} context entries")
+
+                      val answer = postQuestion(endpoint, question, contextEntries)
+
+                      // Compute combined embedding for future context
+                      val combined = "Q: $question\nA: $answer"
+                      val combinedVector = embed(combined) ?: queryVector
+                      if (combinedVector != null) {
+                          synchronized(qaContext) {
+                              qaContext.add(QAEntry(question, answer, combinedVector))
+                              while (qaContext.size > maxContextEntries) qaContext.removeAt(0)
+                          }
+                      }
+
                       ui.post {
                           addEntryToHistory("assistant", answer)
                           sendButton.isEnabled = true
@@ -310,7 +438,7 @@ jobs:
                   }.start()
               }
 
-              private fun postQuestion(endpoint: String, question: String): String {
+              private fun postQuestion(endpoint: String, question: String, context: List<QAEntry>): String {
                   return try {
                       val url = URL(endpoint)
                       val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -322,7 +450,20 @@ jobs:
                           setRequestProperty("Accept", "application/json")
                       }
 
-                      val payload = JSONObject().put("query", question).toString()
+                      val payloadObj = JSONObject().apply {
+                          put("query", question)
+                          if (context.isNotEmpty()) {
+                              val ctxArray = JSONArray()
+                              for (entry in context) {
+                                  ctxArray.put(JSONObject().apply {
+                                      put("question", entry.question)
+                                      put("answer", entry.answer)
+                                  })
+                              }
+                              put("context", ctxArray)
+                          }
+                      }
+                      val payload = payloadObj.toString()
                       OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload) }
 
                       val code = conn.responseCode
@@ -383,6 +524,7 @@ jobs:
 
               private fun clearHistory() {
                   history = JSONArray()
+                  synchronized(qaContext) { qaContext.clear() }
                   saveHistory()
                   renderHistory()
               }
@@ -392,11 +534,9 @@ jobs:
               }
 
               private fun loadHistory() {
-                  // Load saved URL
                   val savedUrl = prefs.getString("saved_url", "") ?: ""
                   urlInput.setText(savedUrl)
 
-                  // Load saved chat
                   val raw = prefs.getString("history", null) ?: return
                   history = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
               }
@@ -459,10 +599,9 @@ jobs:
                   val textView = TextView(this).apply {
                       textSize = 16f
                       setTextColor(Color.parseColor("#1D1B20"))
-                      setTextIsSelectable(true) // Makes it copyable
+                      setTextIsSelectable(true)
                   }
 
-                  // Render Markdown for Agent, plain text for others
                   if (role == "assistant" || role == "error") {
                       markwon.setMarkdown(textView, text)
                   } else {
@@ -482,6 +621,12 @@ jobs:
               }
           }
           EOF
+
+          # Download the on-device embedding model (~9 MB) into assets
+          echo "Downloading Universal Sentence Encoder model..."
+          curl -fsSL -o app/src/main/assets/universal_sentence_encoder.tflite \
+            "https://storage.googleapis.com/mediapipe-models/text_embedder/universal_sentence_encoder/float32/latest/universal_sentence_encoder.tflite"
+          ls -lh app/src/main/assets/
 
       - name: Build debug APK
         run: gradle --no-daemon assembleDebug
